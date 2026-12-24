@@ -54,6 +54,15 @@ header{display:flex;justify-content:space-between;align-items:center;gap:12px;fl
 .key{font-size:14px;display:flex;flex-wrap:wrap;gap:4px 18px;margin-top:18px}
 .dot{display:inline-block;width:13px;height:13px;border-radius:50%;margin-right:6px;vertical-align:-1px;border:1px solid var(--ink)}
 .warn{background:var(--ink);color:var(--pale);border-radius:12px;padding:10px 14px}
+p+h2{margin-top:24px}
+.games{display:grid;gap:10px;margin:12px 0 26px;padding:0;list-style:none}
+.games li{display:flex;gap:8px;align-items:stretch}
+.games a{flex:1;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:2px 12px;min-height:58px;background:var(--pale);border:2px solid var(--ink);border-radius:12px;padding:8px 14px;text-decoration:none;overflow-wrap:anywhere}
+.games small{display:block;font-weight:400;font-size:14px}
+.tag{font-weight:600;font-size:15px}.go .tag{background:var(--go);color:#fff;border-radius:8px;padding:3px 10px;font-weight:800}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+.chips a{display:flex;align-items:center;min-height:44px;border:2px solid var(--ink);border-radius:12px;padding:4px 14px;text-decoration:none;font-size:15px;overflow-wrap:anywhere}
+.chips a.go{background:var(--go);color:#fff}.chips a[aria-current]{background:var(--ink);color:var(--pale)}
 summary{cursor:pointer;font-weight:800;padding:10px 0}
 a{color:inherit;font-weight:800}
 </style>
@@ -84,9 +93,19 @@ const store = {
 };
 
 const room = location.hash.slice(1);
-const KEY = 'mm:' + room;
+let KEY = 'mm:' + room;
 let g = null;          // {seat, me, secret, peer}
 let aes, topic, clients = [];
+// Every other game saved in this browser. They stay connected too, so turns show up and guesses get marked.
+const others = [];     // {room, key, aes, topic, lastSeen}
+// Run fn as if game o were the open one. fn must be synchronous. Skips games that have been removed.
+function within(o, fn){
+  const kept = [g, KEY, aes, topic, lastSeen];
+  [g, KEY, aes, topic, lastSeen] = [store.get(o.key), o.key, o.aes, o.topic, o.lastSeen];
+  try { return g ? fn() : undefined; }
+  finally { o.lastSeen = lastSeen; [g, KEY, aes, topic, lastSeen] = kept; }
+}
+const everyGame = fn => { if (room) fn(); others.forEach(o => within(o, fn)); };
 let draft = [], nameDraft = store.get('mm-name') || '', lastSeen = 0, slow = false, note = '', shown = '', busy = false;
 
 function mark(code, guess){
@@ -149,7 +168,7 @@ function settle(){
   if (changed) commit(); else save();
 }
 const save = () => store.set(KEY, g);
-function commit(){ g.me.rev++; save(); publish(); }
+function commit(){ g.at = Date.now(); g.me.rev++; save(); publish(); }
 
 // ---- network ----
 async function seal(obj, tag){
@@ -157,9 +176,9 @@ async function seal(obj, tag){
   const ct = new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM', iv, additionalData:enc.encode(tag)}, aes, enc.encode(JSON.stringify(obj))));
   const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12); return out;
 }
-async function open(buf, tag){
+async function open(buf, tag, key){
   const u = new Uint8Array(buf);
-  return JSON.parse(dec.decode(await crypto.subtle.decrypt({name:'AES-GCM', iv:u.slice(0,12), additionalData:enc.encode(tag)}, aes, u.slice(12))));
+  return JSON.parse(dec.decode(await crypto.subtle.decrypt({name:'AES-GCM', iv:u.slice(0,12), additionalData:enc.encode(tag)}, key, u.slice(12))));
 }
 const seatNow = () => g ? g.seat : 'B';
 const other = () => seatNow() === 'A' ? 'B' : 'A';
@@ -167,33 +186,39 @@ const isFull = () => g?.seat === 'B' && g.peer?.guest && g.peer.guest !== g.me.i
 async function send(tag, obj, retain, only){
   const live = (only ? [only] : clients).filter(c => c.connected);
   if (!live.length) return;
-  const data = await seal(obj, tag);
-  for (const c of live) c.publish(topic + tag, mqtt.Buffer ? mqtt.Buffer.from(data) : data, {qos:retain ? 1 : 0, retain});
+  const to = topic + tag, data = await seal(obj, tag);
+  for (const c of live) c.publish(to, mqtt.Buffer ? mqtt.Buffer.from(data) : data, {qos:retain ? 1 : 0, retain});
 }
 const publish = only => { if (g && !isFull()) return send(g.seat, g.me, true, only).catch(console.error); };
 const ping = () => { if (g && !isFull()) send(g.seat + 'p', {t:Date.now(), id:g.me.id}, false).catch(console.error); };
 let hostPreview = null;   // what a guest knows before joining
 async function receive(t, payload){
-  const tag = t.slice(topic.length);
-  let d; try { d = await open(payload, tag); } catch { return; }
+  const from = others.find(o => t.startsWith(o.topic));
+  if (!from && !(topic && t.startsWith(topic))) return;
+  const tag = t.slice((from || {topic}).topic.length);
+  let d; try { d = await open(payload, tag, from ? from.aes : aes); } catch { return; }
+  if (from) { within(from, () => accept(tag, d)); render(); } else accept(tag, d);
+}
+function accept(tag, d){
   const o = other();
-  if (tag === o + 'p') { const was = online(); lastSeen = Date.now(); if (!was) { render(); ping(); } return; }
+  if (tag === o + 'p') { const was = online(); lastSeen = Date.now(); if (!was) { ping(); render(); } return; }
   if (tag !== o || !okDoc(d, o)) return;
   if (!g) { if (!hostPreview || d.rev > hostPreview.rev) { hostPreview = d; render(); } return; }
   if (g.seat === 'A' && g.me.guest && g.me.guest !== d.id) return;
   if (g.peer && (g.peer.id !== d.id || d.rev <= g.peer.rev)) return;
   const seated = g.seat === 'B' && d.guest === g.me.id && g.peer?.guest !== g.me.id;
-  g.peer = d; settle(); if (seated) publish(); render();
+  g.peer = d; g.at = Date.now(); settle(); if (seated) publish(); render();
 }
+const listen = c => c.subscribe([topic + other(), topic + other() + 'p'], {qos:1});
 function connect(){
   clients = RELAYS.map(url => {
     const c = mqtt.connect(url, {clientId:'mm' + b64(rand(9)), clean:true, reconnectPeriod:4000, connectTimeout:12000, keepalive:30});
-    c.on('connect', () => { c.subscribe([topic + other(), topic + other() + 'p'], {qos:1}); publish(c); ping(); render(); });
+    c.on('connect', () => { everyGame(() => { listen(c); publish(c); ping(); }); render(); });
     c.on('close', render); c.on('error', () => {});
     c.on('message', (t,p) => receive(t,p));
     return c;
   });
-  setInterval(() => { ping(); render(); }, 20000);
+  setInterval(() => { everyGame(ping); render(); }, 20000);
   setTimeout(() => { slow = true; render(); }, 10000);
 }
 const linked = () => clients.some(c => c.connected);
@@ -222,15 +247,31 @@ const rules = `<details><summary>How to play</summary><p>You each hide a colour 
 const hero = `<div class="hero" aria-hidden="true">${[0,1,2,3].map(c => peg(c)).join('')}</div>`;
 const nameBox = `<label for="name">Your name</label><input id="name" maxlength="20" autocomplete="nickname" placeholder="Type your name">`;
 
+// ---- the list of games ----
+function summary(){
+  const them = g.peer ? g.peer.name : '', p = g.peer;
+  const base = {room:KEY.slice(3), them, at:g.at || 0, round:g.me.round, hard:(g.seat === 'A' ? g.me.mode : p.mode) === 'hard', go:false};
+  if (isFull()) return {...base, text:'Seat taken'};
+  const v = view();
+  const [text, go] = {code:['Choose your code', true], mine:[v.lost ? 'Last chance' : 'Your turn', true], theirs:[`${them}’s turn`],
+    check:['Waiting for marks'], waitcode:[p ? `Waiting for ${them}` : 'Waiting for a friend'],
+    over:p && p.round > g.me.round ? ['Ready for a rematch', true] : [v.won === v.lost ? 'Draw' : v.won ? 'You won' : `${them} won`]}[v.phase];
+  return {...base, text, go:!!go};
+}
+const list = () => [g && summary(), ...others.map(o => within(o, summary))].filter(Boolean).sort((a,b) => b.go - a.go || b.at - a.at);
+const gameList = l => `<h2>My games</h2><ul class="games">${l.map(x => `<li><a href="#${esc(x.room)}" class="${x.go ? 'go' : ''}"><span>${x.them ? esc(x.them) : 'No opponent yet'}<small>Round ${x.round}, ${x.hard ? 'hard' : 'classic'}</small></span><span class="tag">${esc(x.text)}</span></a><button data-do="remove" data-room="${esc(x.room)}" aria-label="Remove game with ${x.them ? esc(x.them) : 'no opponent'}">Remove</button></li>`).join('')}</ul>`;
+const chips = l => l.length < 2 ? '' : `<nav class="chips" aria-label="Switch game">${l.sort((a,b) => a.room < b.room ? -1 : 1).map(x => `<a href="#${esc(x.room)}" ${x.room === room ? 'aria-current="page"' : `class="${x.go ? 'go' : ''}"`}>${x.them ? esc(x.them) : 'No opponent yet'}${x.room !== room && x.go ? `: ${esc(x.text.toLowerCase())}` : ''}</a>`).join('')}</nav>`;
+
 function screen(){
-  if (!room) return `<div class="narrow"><h1>Mastermind</h1><p>Hide a code, send a link, and crack theirs before they crack yours.</p>${hero}
+  const all = list();
+  if (!room) return `<div class="narrow"><h1>Mastermind</h1><p>Hide a code, send a link, and crack theirs before they crack yours.</p>${all.length ? gameList(all) + '<h2>New game</h2>' : hero}
     <form data-form="create">${nameBox}<label for="mode">Difficulty</label><select id="mode"><option value="classic">Classic: 4 pegs, 6 colours</option><option value="hard">Hard: 5 pegs, 8 colours</option></select>
-    <button class="main wide">Create game</button></form>${store.get('mm-last') ? `<p><a href="#${esc(store.get('mm-last'))}">Return to your last game</a></p>` : ''}${rules}</div>`;
+    <button class="main wide">Create game</button></form>${rules}</div>`;
   if (!g) {
     const h = hostPreview;
     if (!h) return `<div class="narrow"><h1>Mastermind</h1>${hero}<p>${slow ? 'Still looking for this game. Ask the person who invited you to open their game page, and keep this one open.' : 'Finding the game…'}</p></div>`;
     if (h.guest) return `<div class="narrow"><h1>This game is full</h1>${hero}<p>Two people are already playing. If one of them is you, use the browser you started in.</p><p><a href="./">Start a new game</a></p></div>`;
-    return `<div class="narrow"><h1>${esc(h.name)} wants to play</h1><p>${h.mode === 'hard' ? 'Hard: 5 pegs, 8 colours.' : 'Classic: 4 pegs, 6 colours.'}</p>${hero}<form data-form="join">${nameBox}<button class="main wide">Join game</button></form>${rules}</div>`;
+    return `<div class="narrow"><h1>${esc(h.name)} wants to play</h1><p>${h.mode === 'hard' ? 'Hard: 5 pegs, 8 colours.' : 'Classic: 4 pegs, 6 colours.'}</p>${hero}<form data-form="join">${nameBox}<button class="main wide">Join game</button></form>${all.length ? '<p><a href="./">My games</a></p>' : ''}${rules}</div>`;
   }
   if (isFull()) return `<div class="narrow"><h1>This game is full</h1>${hero}<p>Someone else joined first.</p><p><a href="./">Start a new game</a></p></div>`;
   const me = g.me, v = view(), p = v.p, n = mode().pegs, them = g.peer ? esc(g.peer.name) : 'your friend';
@@ -250,7 +291,7 @@ function screen(){
   const invite = !g.peer && g.seat === 'A' ? `<section class="entry"><h2>Invite your friend</h2><p>Send this link to one person. The first to join takes the seat.</p><span class="link">${esc(location.href)}</span>
     <div class="row">${navigator.share ? '<button class="main" data-do="share">Share link</button>' : ''}<button data-do="copy">${note || 'Copy link'}</button></div></section>` : '';
   const playing = p?.commit && me.commit;
-  return `<header><h2>Mastermind</h2>${g.peer ? `<span class="on ${online() ? 'yes' : ''}">${them} is ${online() ? 'here' : 'away'}</span>` : ''}</header>
+  return `<header><h2>Mastermind</h2><a href="./">My games</a>${g.peer ? `<span class="on ${online() ? 'yes' : ''}">${them} is ${online() ? 'here' : 'away'}</span>` : ''}</header>${chips(all)}
     ${!linked() ? `<p class="warn">${slow ? 'No connection to the game relay. Moves are saved here and sent once it is back.' : 'Connecting…'}</p>` : ''}
     <div class="status" role="status">${status}</div><p>${sub}</p>${invite}${extra}
     ${playing ? `<div class="boards">${board(`You guess ${them}’s code`, me.guesses, p.answers, n)}${board(`${them} guesses yours`, p.guesses, me.answers, n)}</div>` : ''}
@@ -258,12 +299,13 @@ function screen(){
     <div class="key"><span><i class="dot" style="background:#e5372c"></i>Right colour, right place</span><span><i class="dot" style="background:#fff"></i>Right colour, wrong place</span></div>${rules}`;
 }
 function render(){
+  if (KEY !== 'mm:' + room) return;   // a background game is being updated; the caller draws afterwards
   const html = screen();
-  const ph = g && !isFull() ? view().phase : '';
-  document.title = (ph === 'mine' ? 'Your turn: ' : '') + 'Mastermind for two';
+  const ph = g && !isFull() ? view().phase : '', turns = list().filter(x => x.go && x.room !== room).length;
+  document.title = (turns ? `(${turns}) ` : '') + (ph === 'mine' ? 'Your turn: ' : '') + 'Mastermind for two';
   if (html === shown) return;
   shown = html;
-  const a = document.activeElement, sel = a?.dataset?.do ? `[data-do="${a.dataset.do}"]${a.dataset.i ? `[data-i="${a.dataset.i}"]` : ''}${a.dataset.c ? `[data-c="${a.dataset.c}"]` : ''}` : a?.id === 'name' ? '#name' : '';
+  const a = document.activeElement, sel = a?.dataset?.do ? `[data-do="${a.dataset.do}"]${a.dataset.i ? `[data-i="${a.dataset.i}"]` : ''}${a.dataset.c ? `[data-c="${a.dataset.c}"]` : ''}${a.dataset.room ? `[data-room="${a.dataset.room}"]` : ''}` : a?.id === 'name' ? '#name' : '';
   const opened = !!app.querySelector('details[open]'), md = document.getElementById('mode')?.value;
   app.innerHTML = html;
   if (opened) app.querySelector('details')?.setAttribute('open','');
@@ -283,7 +325,7 @@ const act = {
     const code = draft.slice(0, mode().pegs), ph = view().phase;
     if (ph === 'code') {
       busy = true;
-      try { const salt = b64(rand(12)); g.me.commit = await sha(salt + code.join()); g.secret = {code, salt}; } finally { busy = false; }
+      try { const salt = b64(rand(12)), h = await sha(salt + code.join()); g.me.commit = h; g.secret = {code, salt}; } finally { busy = false; }
     } else if (ph === 'mine') g.me.guesses.push(code);
     else return;
     draft = []; commit(); settle();
@@ -293,6 +335,13 @@ const act = {
     const m = g.me, {round, commit:c, guesses, answers, reveal} = m;
     Object.assign(m, {prev:{round, commit:c, guesses, answers, reveal}, round:round+1, commit:null, guesses:[], answers:[], reveal:null});
     g.secret = null; draft = []; commit();
+  },
+  remove(d){
+    const i = others.findIndex(o => o.room === d.room);
+    if (i < 0 || !confirm('Remove this game? You lose your seat and cannot rejoin it.')) return;
+    const [o] = others.splice(i, 1);
+    clients.forEach(c => c.connected && c.unsubscribe([o.topic + 'A', o.topic + 'Ap', o.topic + 'B', o.topic + 'Bp']));
+    try { localStorage.removeItem(o.key); } catch {}
   },
   async copy(){
     try { await navigator.clipboard.writeText(location.href); note = 'Copied'; } catch { note = 'Select the link above to copy'; }
@@ -317,10 +366,10 @@ app.addEventListener('submit', e => {
   store.set('mm-name', name);
   if (e.target.dataset.form === 'create') {
     const r = b64(rand(16)), me = newMe('A', name); me.mode = document.getElementById('mode').value; me.guest = null;
-    store.set('mm:' + r, {seat:'A', me, secret:null, peer:null}); store.set('mm-last', r);
+    store.set('mm:' + r, {seat:'A', me, secret:null, peer:null}); 
     location.hash = r;
   } else if (hostPreview && !hostPreview.guest) {
-    g = {seat:'B', me:newMe('B', name), secret:null, peer:hostPreview}; store.set('mm-last', room);
+    g = {seat:'B', me:newMe('B', name), secret:null, peer:hostPreview}; 
     save(); publish(); ping(); render();
   }
 });
@@ -331,16 +380,38 @@ addEventListener('keydown', e => {
   else if (e.key === 'Enter' && !e.target.closest('button,summary,a')) run('submit');
 });
 addEventListener('hashchange', () => location.reload());
-addEventListener('storage', e => { if (room && e.key === KEY) { g = store.get(KEY); render(); } });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { ping(); render(); } });
+addEventListener('storage', async e => {
+  if (!e.key?.startsWith('mm:')) return;
+  if (room && e.key === KEY) { if (e.newValue) g = store.get(KEY); }
+  else if (e.newValue && !others.some(o => o.key === e.key)) {
+    const o = await watch(e.key.slice(3));
+    if (o) { if (!clients.length) connect(); clients.forEach(c => c.connected && within(o, () => listen(c))); }
+  }
+  render();
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { everyGame(ping); render(); } });
 setInterval(check, 1500);
 
+const goodRoom = r => /^[\w-]{22}$/.test(r);
+async function unlock(r){
+  return {aes:await crypto.subtle.importKey('raw', unb64(r), 'AES-GCM', false, ['encrypt','decrypt']),
+    topic:'mm2p/' + (await sha('topic:' + r)).slice(0,24) + '/'};
+}
+async function watch(r){
+  if (!goodRoom(r) || r === room) return;
+  const o = {room:r, key:'mm:' + r, lastSeen:0, ...await unlock(r)};
+  if (others.some(x => x.room === r)) return;
+  try { if (!within(o, () => { summary(); return true; })) return; } catch { return; }   // skip unreadable saves
+  others.push(o); return o;
+}
 (async () => {
-  if (!room) return render();
-  if (!/^[\w-]{22}$/.test(room)) { app.innerHTML = '<div class="narrow"><h1>That link is incomplete</h1><p>Ask for it again, or <a href="./">start a new game</a>.</p></div>'; return; }
-  aes = await crypto.subtle.importKey('raw', unb64(room), 'AES-GCM', false, ['encrypt','decrypt']);
-  topic = 'mm2p/' + (await sha('topic:' + room)).slice(0,24) + '/';
-  g = store.get(KEY); settle(); render(); connect();
+  if (room && !goodRoom(room)) { app.innerHTML = '<div class="narrow"><h1>That link is incomplete</h1><p>Ask for it again, or <a href="./">start a new game</a>.</p></div>'; return; }
+  let keys = []; try { keys = Object.keys(localStorage).filter(k => k.startsWith('mm:')); } catch {}
+  if (room) { ({aes, topic} = await unlock(room)); g = store.get(KEY); }
+  await Promise.all(keys.map(k => watch(k.slice(3))));
+  if (room) settle();
+  render();
+  if (room || others.length) connect();
 })();
 }
 </script>
