@@ -43,6 +43,7 @@ header{display:flex;justify-content:space-between;align-items:center;gap:12px;fl
 .peg.c{background:radial-gradient(circle at 34% 28%,#fff9 0 9%,#fff0 32%),var(--c);color:var(--t);box-shadow:inset 0 -4px 5px #0004,0 2px 3px #0006}
 .marks{display:grid;grid-template-columns:repeat(3,13px);gap:4px}.marks:has(:nth-child(4):last-child){grid-template-columns:repeat(2,13px)}
 .marks i{width:13px;height:13px;border-radius:50%;background:var(--deep)}
+.line small{font-size:13px;line-height:1.15;font-weight:600}
 .marks .k{background:#e5372c;box-shadow:0 0 0 1px #fff}.marks .w{background:#fff}
 .entry{background:var(--pale);border:2px solid var(--ink);border-radius:20px;padding:16px;margin-top:14px}
 .entry .peg:not(.c){background:#d9bd8a}
@@ -202,11 +203,11 @@ const online = () => Date.now() - lastSeen < 75000;
 const peg = (c, tag='span', attr='') => c === undefined ? `<${tag} class="peg" ${attr}></${tag}>`
   : `<${tag} class="peg c" style="--c:${COLORS[c][0]};--t:${COLORS[c][1]}" title="${COLORS[c][2]}" ${attr}>${c+1}</${tag}>`;
 const pegs = (code, n) => `<div class="pegs">${Array.from({length:n}, (_,i) => peg(code[i])).join('')}</div>`;
-const marks = (a, n) => `<div class="marks" ${a ? `role="img" aria-label="${a[0]} exact, ${a[1]} right colour wrong place"` : ''}>${Array.from({length:n}, (_,i) => `<i class="${!a ? '' : i < a[0] ? 'k' : i < a[0]+a[1] ? 'w' : ''}"></i>`).join('')}</div>`;
+const marks = (a, n, sent) => sent && !a ? '<small>Not marked yet</small>' : a && !a[0] && !a[1] ? '<small>None right</small>' : `<div class="marks" ${a ? `role="img" aria-label="${a[0]} exact, ${a[1]} right colour wrong place"` : ''}>${Array.from({length:n}, (_,i) => `<i class="${!a ? '' : i < a[0] ? 'k' : i < a[0]+a[1] ? 'w' : ''}"></i>`).join('')}</div>`;
 function board(title, guesses, answers, n){
   const rows = Math.min(TRIES, Math.max(guesses.length + 1, 6));
   return `<section class="board"><h2>${title}</h2>${Array.from({length:rows}, (_,i) =>
-    `<div class="line"><b>${i+1}</b>${pegs(guesses[i] || [], n)}${marks(answers[i], n)}</div>`).join('')}</section>`;
+    `<div class="line"><b>${i+1}</b>${pegs(guesses[i] || [], n)}${marks(answers[i], n, i < guesses.length)}</div>`).join('')}</section>`;
 }
 function picker(label, button){
   const m = mode();
@@ -238,7 +239,7 @@ function screen(){
   if (v.phase === 'waitcode') { status = g.peer ? `Waiting for ${them} to ${g.peer.round < me.round ? 'start the next round' : 'choose a code'}` : 'Waiting for your friend to join'; }
   if (v.phase === 'mine') { status = v.lost ? 'Last chance' : 'Your turn'; sub = v.lost ? `${them} cracked your code. Crack theirs now to draw.` : `Guess ${me.guesses.length+1} of ${TRIES}.`; extra = picker('Your guess', 'Submit guess'); }
   if (v.phase === 'theirs') { status = `${them}’s turn`; sub = v.won ? `You cracked it. ${them} gets one last guess to draw.` : 'Your turn comes next.'; }
-  if (v.phase === 'check') { status = `Checking with ${them}`; sub = `The marks appear as soon as ${them} has the game open.`; }
+  if (v.phase === 'check') { status = `Checking with ${them}`; sub = `Your last guess is not marked yet. The marks appear as soon as ${them} has the game open.`; }
   if (v.phase === 'over') {
     status = v.won && v.lost ? 'A draw. You both cracked it' : v.won ? 'You win' : v.lost ? `${them} wins` : 'A draw. Both codes survived';
     sub = `Rounds won: you ${me.tally[0]}, ${them} ${me.tally[1]}.`;
