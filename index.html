@@ -78,9 +78,11 @@ body{color:var(--snow);display:flex;flex-direction:column;background:linear-grad
 .board,.hero{position:relative;padding-top:34px}
 .board::before,.hero::before{content:"";position:absolute;inset:-5px 0 auto;height:24px;border-radius:20px 20px 0 0;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='24'%3E%3Cpath d='M0 0H160V9C150 9 148 20 136 20S124 11 112 11 98 23 84 23 70 10 58 10 46 17 36 17 14 9 0 9Z' fill='%23fff'/%3E%3C/svg%3E") repeat-x 50% 0}
 .hero{padding-top:58px}
-.hero .peg{position:relative}
-.hero .peg::before{content:"";position:absolute;left:50%;top:-11%;width:24%;height:14%;transform:translateX(-50%);background:linear-gradient(90deg,#b8862b,#ffe08a,#b8862b);border-radius:4px 4px 0 0}
-.hero .peg::after{content:"";position:absolute;left:50%;bottom:110%;width:2px;height:26px;background:#ffe08a}
+.peg.c{position:relative;--s:color-mix(in srgb,var(--t) 50%,transparent);background:radial-gradient(circle at 32% 26%,#fffc 0 7%,#fff0 30%),radial-gradient(circle at 50% 45%,#0000 55%,#0005 100%),linear-gradient(#0000 17%,var(--s) 17% 21%,#0000 21% 79%,var(--s) 79% 83%,#0000 83%),var(--c)}
+.peg.c::before{content:"";position:absolute;left:50%;top:-10%;width:30%;height:15%;transform:translateX(-50%);background:linear-gradient(90deg,#a87420,#ffe08a 45%,#a87420);border-radius:3px 3px 1px 1px}
+.peg.c::after{content:"";position:absolute;left:50%;top:-23%;width:17%;height:17%;transform:translateX(-50%);border:1.5px solid #d9a441;border-radius:50%}
+.line{padding:11px 0 5px}.entry .pegs{margin-top:18px}.pal{row-gap:20px;padding-top:8px}
+.hero .peg.c::after{top:auto;bottom:110%;width:2px;height:26px;border:0;border-radius:0;background:#ffe08a}
 .scene{display:block;width:100%;height:clamp(150px,24vw,260px);margin-top:auto;flex:none}
 .snow{position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:0}
 .snow i{position:absolute;top:-10px;border-radius:50%;background:#fff;opacity:.75;animation:fall linear infinite}
