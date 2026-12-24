@@ -1,4 +1,4 @@
-# Mastermind for two
+# Colorcode Duel
 
 Play at https://fonz-lu.github.io/mastermind/
 
