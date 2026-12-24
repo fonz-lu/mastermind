@@ -92,7 +92,8 @@ const store = {
   set(k,v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
 };
 
-const room = location.hash.slice(1);
+const backup = /^#me-([\w-]{22})$/.exec(location.hash)?.[1];   // a personal backup link was opened
+const room = backup ? '' : location.hash.slice(1);
 let KEY = 'mm:' + room;
 let g = null;          // {seat, me, secret, peer}
 let aes, topic, clients = [];
@@ -167,13 +168,97 @@ function settle(){
   }
   if (changed) commit(); else save();
 }
-const save = () => store.set(KEY, g);
+const save = () => { store.set(KEY, g); syncSoon(); };
 function commit(){ g.at = Date.now(); g.me.rev++; save(); publish(); }
 
+// ---- backup link ----
+// Opt-in. The link holds a personal key. Each saved game, secret code included, is encrypted with that key and
+// kept on the relays, so any browser with the link can load it. Browsers sharing a link merge their copies.
+let vault = null;      // {key, aes, topic}
+const goneRooms = () => store.get('mm-gone') || [];
+const savedRooms = () => { try { return Object.keys(localStorage).filter(k => k.startsWith('mm:')).map(k => k.slice(3)).filter(goodRoom); } catch { return []; } };
+const canon = x => JSON.stringify([x.me, x.peer, x.secret]);
+async function openVault(key){
+  vault = {key, aes:await crypto.subtle.importKey('raw', unb64(key), 'AES-GCM', false, ['encrypt','decrypt']),
+    topic:'mm2p/' + (await sha('vault:' + key)).slice(0,24) + '/'};
+}
+// Read what the relay already holds before writing to it, so an old copy never replaces a newer one.
+function joinVault(c){
+  if (!vault) return;
+  c.seen = new Map(); c.ready = false; clearTimeout(c.timer);
+  c.subscribe(vault.topic + '+', {qos:1});
+  c.timer = setTimeout(() => { c.ready = true; syncSoon(); render(); }, 2500);
+}
+let syncing = false;
+function syncSoon(){ if (!vault || syncing) return; syncing = true; Promise.resolve().then(() => { syncing = false; return sync(); }).catch(console.error); }
+async function sync(){
+  const items = [...savedRooms().map(r => ({room:r, g:store.get('mm:' + r)})).filter(x => x.g), ...goneRooms().map(r => ({room:r, gone:true}))];
+  for (const x of items) {
+    const now = x.gone ? 'gone' : canon(x.g), to = clients.filter(c => c.connected && c.ready && c.seen.get(x.room) !== now && c.seen.get(x.room) !== 'gone');
+    if (!to.length) continue;
+    to.forEach(c => c.seen.set(x.room, now));
+    const tag = (await sha('slot:' + vault.key + x.room)).slice(0,24), data = await seal(x, tag, vault.aes);
+    for (const c of to) c.publish(vault.topic + tag, mqtt.Buffer ? mqtt.Buffer.from(data) : data, {qos:1, retain:true}, err => { if (err) c.seen.delete(x.room); render(); });
+  }
+}
+const backedUp = () => clients.some(c => c.connected && c.ready && savedRooms().every(r => { const x = store.get('mm:' + r); return !x || c.seen.get(r) === canon(x); }));
+function okGame(x){
+  const m = x && x.me && MODES[x.seat === 'A' ? x.me.mode : x.peer?.mode];
+  return !!m && 'AB'.includes(x.seat) && x.me.seat === x.seat && typeof x.me.id === 'string' && typeof x.me.name === 'string' && int(x.me.rev,1,1e9)
+    && Array.isArray(x.me.tally) && x.me.tally.length === 2 && x.me.tally.every(n => int(n,0,1e6))
+    && okRound(x.me, m) && (x.me.prev === null || okRound(x.me.prev, m))
+    && (x.peer === null || (typeof x.peer.name === 'string' && typeof x.peer.id === 'string' && int(x.peer.rev,1,1e9) && okRound(x.peer, m) && (x.peer.prev === null || okRound(x.peer.prev, m))))
+    && (x.secret === null || (Array.isArray(x.secret.code) && x.secret.code.length === m.pegs && x.secret.code.every(c => int(c,0,m.colors-1)) && typeof x.secret.salt === 'string'));
+}
+// Combine two copies of one game. Gives the same answer whichever way round they are passed.
+function mergeGames(a, b){
+  if (a.me.id !== b.me.id || canon(a) === canon(b)) return a;
+  const pick = (...fs) => { for (const f of fs) if (f(a) !== f(b)) return f(b) > f(a) ? b : a; return canon(b) > canon(a) ? b : a; };
+  let me, secret;
+  if (a.me.round !== b.me.round) { const hi = a.me.round > b.me.round ? a : b; me = {...hi.me}; secret = hi.secret; }
+  else {
+    // The code and the answers given about it always travel together.
+    const code = pick(x => x.me.answers.length, x => +!!x.me.commit, x => x.me.rev), moves = pick(x => x.me.guesses.length, x => x.me.rev);
+    me = {...code.me, guesses:moves.me.guesses, reveal:a.me.reveal || b.me.reveal, prev:a.me.prev || b.me.prev,
+      tally:[0,1].map(i => Math.max(a.me.tally[i], b.me.tally[i]))};
+    secret = code.secret;
+  }
+  if (me.seat === 'A') me.guest = a.me.guest || b.me.guest || null;
+  const top = a.me.rev >= b.me.rev ? a.me : b.me, bare = m => JSON.stringify({...m, rev:0});
+  const tied = a.me.rev === b.me.rev && bare(a.me) !== bare(b.me);
+  me.rev = top.rev + (bare(me) === bare(top) && !tied ? 0 : 1);
+  const peer = !a.peer || !b.peer ? a.peer || b.peer : pick(x => x.peer.rev).peer;
+  return {...a, me, secret, peer, at:Math.max(a.at || 0, b.at || 0)};
+}
+async function fromVault(c, tag, payload){
+  let d; try { d = await open(payload, tag, vault.aes); } catch { return; }
+  if (!d || !goodRoom(d.room)) return;
+  const key = 'mm:' + d.room;
+  if (d.gone) {
+    c.seen.set(d.room, 'gone');
+    const i = others.findIndex(o => o.room === d.room); if (i >= 0) others.splice(i, 1);
+    if (store.get(key)) try { localStorage.removeItem(key); } catch {}
+    if (room === d.room && g) return location.replace('./');
+    return render();
+  }
+  if (!okGame(d.g) || goneRooms().includes(d.room)) return;
+  c.seen.set(d.room, canon(d.g));
+  const mine = store.get(key), next = mine ? mergeGames(mine, d.g) : d.g;
+  const moved = !mine || canon(mine) !== canon(next);
+  if (!nameDraft) { nameDraft = next.me.name; store.set('mm-name', nameDraft); }
+  if (moved) {
+    store.set(key, next);
+    const wake = () => { settle(); if (!mine) clients.forEach(x => x.connected && listen(x)); publish(); };
+    if (d.room === room) { g = next; wake(); }
+    else { const o = others.find(x => x.room === d.room) || await watch(d.room); if (o) within(o, wake); }
+  }
+  syncSoon(); render();
+}
+
 // ---- network ----
-async function seal(obj, tag){
+async function seal(obj, tag, key = aes){
   const iv = rand(12);
-  const ct = new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM', iv, additionalData:enc.encode(tag)}, aes, enc.encode(JSON.stringify(obj))));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM', iv, additionalData:enc.encode(tag)}, key, enc.encode(JSON.stringify(obj))));
   const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12); return out;
 }
 async function open(buf, tag, key){
@@ -192,7 +277,8 @@ async function send(tag, obj, retain, only){
 const publish = only => { if (g && !isFull()) return send(g.seat, g.me, true, only).catch(console.error); };
 const ping = () => { if (g && !isFull()) send(g.seat + 'p', {t:Date.now(), id:g.me.id}, false).catch(console.error); };
 let hostPreview = null;   // what a guest knows before joining
-async function receive(t, payload){
+async function receive(c, t, payload){
+  if (vault && t.startsWith(vault.topic)) return fromVault(c, t.slice(vault.topic.length), payload);
   const from = others.find(o => t.startsWith(o.topic));
   if (!from && !(topic && t.startsWith(topic))) return;
   const tag = t.slice((from || {topic}).topic.length);
@@ -213,9 +299,9 @@ const listen = c => c.subscribe([topic + other(), topic + other() + 'p'], {qos:1
 function connect(){
   clients = RELAYS.map(url => {
     const c = mqtt.connect(url, {clientId:'mm' + b64(rand(9)), clean:true, reconnectPeriod:4000, connectTimeout:12000, keepalive:30});
-    c.on('connect', () => { everyGame(() => { listen(c); publish(c); ping(); }); render(); });
+    c.on('connect', () => { joinVault(c); everyGame(() => { listen(c); publish(c); ping(); }); render(); });
     c.on('close', render); c.on('error', () => {});
-    c.on('message', (t,p) => receive(t,p));
+    c.on('message', (t,p) => receive(c,t,p));
     return c;
   });
   setInterval(() => { everyGame(ping); render(); }, 20000);
@@ -262,11 +348,20 @@ const list = () => [g && summary(), ...others.map(o => within(o, summary))].filt
 const gameList = l => `<h2>My games</h2><ul class="games">${l.map(x => `<li><a href="#${esc(x.room)}" class="${x.go ? 'go' : ''}"><span>${x.them ? esc(x.them) : 'No opponent yet'}<small>Round ${x.round}, ${x.hard ? 'hard' : 'classic'}</small></span><span class="tag">${esc(x.text)}</span></a><button data-do="remove" data-room="${esc(x.room)}" aria-label="Remove game with ${x.them ? esc(x.them) : 'no opponent'}">Remove</button></li>`).join('')}</ul>`;
 const chips = l => l.length < 2 ? '' : `<nav class="chips" aria-label="Switch game">${l.sort((a,b) => a.room < b.room ? -1 : 1).map(x => `<a href="#${esc(x.room)}" ${x.room === room ? 'aria-current="page"' : `class="${x.go ? 'go' : ''}"`}>${x.them ? esc(x.them) : 'No opponent yet'}${x.room !== room && x.go ? `: ${esc(x.text.toLowerCase())}` : ''}</a>`).join('')}</nav>`;
 
+function backupBox(){
+  if (!vault) return `<section class="entry"><h2>Backup link</h2><p>Get one private link that brings back all your games, on this or any other device.</p><button data-do="backup">Create my backup link</button></section>`;
+  return `<section class="entry"><h2>Backup link</h2><p>Save this once, for example in your notes or as a message to yourself. It stays up to date.</p><span class="link">${esc(vaultUrl())}</span>
+    <div class="row"><button data-do="copy">${note || 'Copy link'}</button><span>${backedUp() ? 'All games backed up' : 'Backing up…'}</span></div>
+    <p>Keep it to yourself: anyone with it can see your secret codes and play as you. To invite a friend, use the link inside a game.</p></section>`;
+}
+const vaultUrl = () => location.href.split('#')[0] + '#me-' + vault.key;
 function screen(){
+  if (backup) return `<div class="narrow"><h1>Bring back your games</h1>${hero}<p>This backup link loads its games into this browser and keeps them in step from now on. Games already here are added to it.</p>
+    <p class="warn">Only continue if this is your own link. Whoever has it can see your secret codes.</p><button class="main wide" data-do="restore">Restore my games</button><p><a href="./">Not now</a></p></div>`;
   const all = list();
-  if (!room) return `<div class="narrow"><h1>Mastermind</h1><p>Hide a code, send a link, and crack theirs before they crack yours.</p>${all.length ? gameList(all) + '<h2>New game</h2>' : hero}
+  if (!room) return `<div class="narrow"><h1>Mastermind</h1><p>Hide a code, send a link, and crack theirs before they crack yours.</p>${all.length ? gameList(all) + '<h2>New game</h2>' : hero}${vault && !all.length ? `<p>${slow ? 'No games found for your backup link yet. If you expect some, open the game on the device you last used.' : 'Looking for your saved games…'}</p>` : ''}
     <form data-form="create">${nameBox}<label for="mode">Difficulty</label><select id="mode"><option value="classic">Classic: 4 pegs, 6 colours</option><option value="hard">Hard: 5 pegs, 8 colours</option></select>
-    <button class="main wide">Create game</button></form>${rules}</div>`;
+    <button class="main wide">Create game</button></form>${all.length || vault ? backupBox() : ''}${rules}</div>`;
   if (!g) {
     const h = hostPreview;
     if (!h) return `<div class="narrow"><h1>Mastermind</h1>${hero}<p>${slow ? 'Still looking for this game. Ask the person who invited you to open their game page, and keep this one open.' : 'Finding the game…'}</p></div>`;
@@ -336,15 +431,22 @@ const act = {
     Object.assign(m, {prev:{round, commit:c, guesses, answers, reveal}, round:round+1, commit:null, guesses:[], answers:[], reveal:null});
     g.secret = null; draft = []; commit();
   },
+  async backup(){
+    if (vault) return;
+    const key = store.get('mm-vault') || b64(rand(16)); store.set('mm-vault', key); store.set('mm-gone', []);
+    await openVault(key); clients.forEach(c => c.connected && joinVault(c));
+  },
+  restore(){ store.set('mm-vault', backup); store.set('mm-gone', []); location.replace('./'); },
   remove(d){
     const i = others.findIndex(o => o.room === d.room);
     if (i < 0 || !confirm('Remove this game? You lose your seat and cannot rejoin it.')) return;
     const [o] = others.splice(i, 1);
     clients.forEach(c => c.connected && c.unsubscribe([o.topic + 'A', o.topic + 'Ap', o.topic + 'B', o.topic + 'Bp']));
     try { localStorage.removeItem(o.key); } catch {}
+    if (vault) { store.set('mm-gone', [...goneRooms(), o.room]); syncSoon(); }
   },
   async copy(){
-    try { await navigator.clipboard.writeText(location.href); note = 'Copied'; } catch { note = 'Select the link above to copy'; }
+    try { await navigator.clipboard.writeText(room ? location.href : vaultUrl()); note = 'Copied'; } catch { note = 'Select the link above to copy'; }
     setTimeout(() => { note = ''; render(); }, 2500);
   },
   async share(){ try { await navigator.share({title:'Mastermind', text:'Crack my code before I crack yours:', url:location.href}); } catch {} }
@@ -406,12 +508,13 @@ async function watch(r){
 }
 (async () => {
   if (room && !goodRoom(room)) { app.innerHTML = '<div class="narrow"><h1>That link is incomplete</h1><p>Ask for it again, or <a href="./">start a new game</a>.</p></div>'; return; }
-  let keys = []; try { keys = Object.keys(localStorage).filter(k => k.startsWith('mm:')); } catch {}
+  if (backup) return render();
+  const mine = store.get('mm-vault'); if (typeof mine === 'string' && goodRoom(mine)) await openVault(mine);
   if (room) { ({aes, topic} = await unlock(room)); g = store.get(KEY); }
-  await Promise.all(keys.map(k => watch(k.slice(3))));
+  await Promise.all(savedRooms().map(watch));
   if (room) settle();
   render();
-  if (room || others.length) connect();
+  if (room || others.length || vault) connect();
 })();
 }
 </script>
