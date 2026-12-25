@@ -295,7 +295,7 @@ const myChannel = () => { const c = store.get('mm-ntfy'); return NTFY.test(c) ? 
 async function post(channel, text){
   const q = new URLSearchParams({title:'Colorcode Duel', click:location.href.split('#')[0]});
   const res = await fetch(`https://ntfy.sh/${channel}?${q}`, {method:'POST', body:text, keepalive:true, referrerPolicy:'no-referrer', credentials:'omit'});
-  if (!res.ok) throw Error('ntfy ' + res.status);
+  if (!res.ok) throw Object.assign(Error('ntfy ' + res.status), {status:res.status});
 }
 let owed = [];         // notifications waiting for the move itself to go out
 function tell(text){
@@ -519,7 +519,11 @@ const act = {
   async test(){
     testNote = 'Sending…'; render();
     try { await post(myChannel(), 'Notifications work. You will hear when someone plays.'); testNote = 'Sent. It should arrive on your phone soon.'; }
-    catch { testNote = 'Could not reach ntfy.sh. An ad blocker may be blocking it.'; }
+    catch (e) {
+      testNote = e.status === 429 ? 'ntfy.sh is reachable, but says too many messages were sent from your network. Try again later.'
+        : e.status ? `ntfy.sh is reachable, but refused the message (error ${e.status}).`
+        : 'Could not reach ntfy.sh. If you use an ad blocker such as AdGuard, allow ntfy.sh in it and try again. <a href="https://ntfy.sh/v1/health">Check the connection</a>: it should say "healthy":true.';
+    }
   },
   async copy(d){
     const channel = d.what === 'channel';
