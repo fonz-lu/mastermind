@@ -325,11 +325,16 @@ function accept(tag, d){
   g.peer = d; g.at = Date.now(); settle(); if (seated) publish(); render();
 }
 const listen = c => c.subscribe([topic + other(), topic + other() + 'p'], {qos:1});
+// Phones cut connections while a page is in the background, so only report a problem after 12 seconds of trying.
+let downSince = 0, everLinked = false;
+const waitForLink = () => { downSince = Date.now(); setTimeout(render, 12100); };
+const linkLost = () => downSince && Date.now() - downSince >= 12000;
 function connect(){
+  waitForLink();
   clients = RELAYS.map(url => {
-    const c = mqtt.connect(url, {clientId:'mm' + b64(rand(9)), clean:true, reconnectPeriod:4000, connectTimeout:12000, keepalive:30});
-    c.on('connect', () => { joinVault(c); everyGame(() => { listen(c); publish(c); ping(); }); render(); });
-    c.on('close', render); c.on('error', () => {});
+    const c = mqtt.connect(url, {clientId:'mm' + b64(rand(9)), clean:true, reconnectPeriod:2000, connectTimeout:12000, keepalive:30});
+    c.on('connect', () => { downSince = 0; everLinked = true; joinVault(c); everyGame(() => { listen(c); publish(c); ping(); }); render(); });
+    c.on('close', () => { if (!linked() && !downSince) waitForLink(); render(); }); c.on('error', () => {});
     c.on('message', (t,p) => receive(c,t,p));
     return c;
   });
@@ -416,7 +421,7 @@ function screen(){
     <div class="row">${navigator.share ? '<button class="main" data-do="share">Share link</button>' : ''}<button data-do="copy">${note || 'Copy link'}</button></div></section>` : '';
   const playing = p?.commit && me.commit;
   return `<header><h2>Colorcode Duel</h2><a href="./">My games</a>${g.peer ? `<span class="on ${online() ? 'yes' : ''}">${them} is ${online() ? 'here' : 'away'}</span>` : ''}</header>${chips(all)}
-    ${!linked() ? `<p class="warn">${slow ? 'No connection to the game relay. Moves are saved here and sent once it is back.' : 'Connecting…'}</p>` : ''}
+    ${!linked() ? `<p class="warn">${linkLost() ? 'No connection to the game relays. Check your internet connection. Moves are saved here and sent once it is back.' : everLinked ? 'Reconnecting…' : 'Connecting…'}</p>` : ''}
     <div class="status" role="status">${status}</div><p>${sub}</p>${invite}${extra}
     ${playing ? `<div class="boards">${board(`You guess ${them}’s code`, me.guesses, p.answers, n)}${board(`${them} guesses yours`, p.guesses, me.answers, n)}</div>` : ''}
     ${me.commit && g.secret ? `<div class="entry"><h2>Your secret code</h2><div style="margin-top:12px">${pegs(g.secret.code, n)}</div></div>` : ''}
@@ -520,7 +525,7 @@ addEventListener('storage', async e => {
   }
   render();
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { everyGame(ping); render(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { if (clients.length && !linked()) waitForLink(); everyGame(ping); render(); } });
 setInterval(check, 1500);
 
 const goodRoom = r => /^[\w-]{22}$/.test(r);
