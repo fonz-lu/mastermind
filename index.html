@@ -144,7 +144,7 @@ function mark(code, guess){
   for (const c of new Set(code)) same += Math.min(code.filter(x => x === c).length, guess.filter(x => x === c).length);
   return [k, same - k];
 }
-const newMe = (seat, name) => ({id:b64(rand(9)), seat, name, rev:1, round:1, commit:null, guesses:[], answers:[], marked:null, undone:[], reveal:null, tally:[0,0], prev:null});
+const newMe = (seat, name) => ({id:b64(rand(9)), seat, name, rev:1, round:1, commit:null, guesses:[], answers:[], reveal:null, tally:[0,0], prev:null});
 
 // ---- validation of what arrives from the other player ----
 const int = (n,lo,hi) => Number.isInteger(n) && n >= lo && n <= hi;
@@ -154,7 +154,6 @@ function okRound(d, m){
     && Array.isArray(d.guesses) && d.guesses.length <= TRIES && d.guesses.every(code)
     && Array.isArray(d.answers) && d.answers.length <= TRIES
     && d.answers.every(a => Array.isArray(a) && a.length === 2 && a.every(x => int(x,0,m.pegs)) && a[0]+a[1] <= m.pegs)
-    && (d.marked == null || code(d.marked))
     && (d.reveal === null || (code(d.reveal.code) && typeof d.reveal.salt === 'string'));
 }
 function okDoc(d, seat){
@@ -186,23 +185,10 @@ function settle(){
   if (!g) return;
   const me = g.me, p = peerRound(); let changed = false;
   if (g.seat === 'A' && g.peer && !me.guest) { me.guest = g.peer.id; changed = true; }
-  if (p) {
-    // A guess can be taken back until it is marked. If the mark was already on its way, the marked guess stands.
-    // "marked" is the last guess a player answered, so both sides restore the same one.
-    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b), n = me.guesses.length, i = p.answers.length - 1;
-    const back = (me.undone || []).filter(u => u[0] === i).map(u => u[1]);
-    const stand = p.marked ? back.find(c => same(c, p.marked)) : i === n ? back.at(-1) : undefined;
-    if (stand && i >= n - 1 && i <= n && !same(me.guesses[i], stand)) {
-      me.guesses = [...me.guesses.slice(0, i), stand]; g.stands = `${me.round}:${i}`; changed = true;
-      if (KEY === 'mm:' + room) draft = [];
-    }
-    const j = me.answers.length - 1;
-    if (j >= 0 && me.marked && !same(p.guesses[j], me.marked)) p.guesses = [...p.guesses.slice(0, j), me.marked];
-  }
   if (p && me.commit && g.secret) {
     // Never answer guesses made out of turn: that would leak extra hints.
     const allowed = me.guesses.length + ((me.round % 2 === 1) === (g.seat === 'A') ? 0 : 1);
-    while (me.answers.length < Math.min(p.guesses.length, allowed)) { me.marked = p.guesses[me.answers.length]; me.answers.push(mark(g.secret.code, me.marked)); changed = true; }
+    while (me.answers.length < Math.min(p.guesses.length, allowed)) { me.answers.push(mark(g.secret.code, p.guesses[me.answers.length])); changed = true; }
     const v = view();
     if (v.phase === 'over' && !me.reveal) {
       me.reveal = g.secret; changed = true;
@@ -249,7 +235,6 @@ function okGame(x){
   const m = x && x.me && MODES[x.seat === 'A' ? x.me.mode : x.peer?.mode];
   return !!m && 'AB'.includes(x.seat) && x.me.seat === x.seat && typeof x.me.id === 'string' && typeof x.me.name === 'string' && int(x.me.rev,1,1e9)
     && Array.isArray(x.me.tally) && x.me.tally.length === 2 && x.me.tally.every(n => int(n,0,1e6))
-    && (x.me.undone === undefined || (Array.isArray(x.me.undone) && x.me.undone.every(Array.isArray)))
     && okRound(x.me, m) && (x.me.prev === null || okRound(x.me.prev, m))
     && (x.peer === null || (typeof x.peer.name === 'string' && typeof x.peer.id === 'string' && int(x.peer.rev,1,1e9) && okRound(x.peer, m) && (x.peer.prev === null || okRound(x.peer.prev, m))))
     && (x.secret === null || (Array.isArray(x.secret.code) && x.secret.code.length === m.pegs && x.secret.code.every(c => int(c,0,m.colors-1)) && typeof x.secret.salt === 'string'));
@@ -262,8 +247,8 @@ function mergeGames(a, b){
   if (a.me.round !== b.me.round) { const hi = a.me.round > b.me.round ? a : b; me = {...hi.me}; secret = hi.secret; }
   else {
     // The code and the answers given about it always travel together.
-    const code = pick(x => x.me.answers.length, x => +!!x.me.commit, x => x.me.rev), moves = pick(x => (x.me.undone || []).length, x => x.me.guesses.length, x => x.me.rev);
-    me = {...code.me, guesses:moves.me.guesses, undone:moves.me.undone || [], reveal:a.me.reveal || b.me.reveal, prev:a.me.prev || b.me.prev,
+    const code = pick(x => x.me.answers.length, x => +!!x.me.commit, x => x.me.rev), moves = pick(x => x.me.guesses.length, x => x.me.rev);
+    me = {...code.me, guesses:moves.me.guesses, reveal:a.me.reveal || b.me.reveal, prev:a.me.prev || b.me.prev,
       tally:[0,1].map(i => Math.max(a.me.tally[i], b.me.tally[i]))};
     secret = code.secret;
   }
@@ -373,7 +358,7 @@ function picker(label, button){
    <button data-do="clear">Clear</button>${g.me.commit ? '' : '<button data-do="random">Random</button>'}</div></section>`;
 }
 const full = () => Array.from({length:mode().pegs}, (_,i) => draft[i]).every(x => x !== undefined);
-const rules = `<details><summary>How to play</summary><p>You each hide a colour code. Take turns guessing the other's. After each guess you get one mark per peg: red for the right colour in the right place, white for the right colour in the wrong place. Marks are not in order.</p><p>Crack the code in fewer guesses to win. If the starting player cracks it first, the other gets one last guess to draw. You can take a guess back until it is marked. You each have ${TRIES} guesses, and the start alternates between rounds.</p></details>`;
+const rules = `<details><summary>How to play</summary><p>You each hide a colour code. Take turns guessing the other's. After each guess you get one mark per peg: red for the right colour in the right place, white for the right colour in the wrong place. Marks are not in order.</p><p>Crack the code in fewer guesses to win. If the starting player cracks it first, the other gets one last guess to draw. You each have ${TRIES} guesses, and the start alternates between rounds.</p></details>`;
 const hero = `<div class="hero" aria-hidden="true">${[0,1,2,3].map(c => peg(c)).join('')}</div>`;
 const nameBox = `<label for="name">Your name</label><input id="name" maxlength="20" autocomplete="nickname" placeholder="Type your name">`;
 
@@ -419,7 +404,7 @@ function screen(){
   if (v.phase === 'waitcode') { status = g.peer ? `Waiting for ${them} to ${g.peer.round < me.round ? 'start the next round' : 'choose a code'}` : 'Waiting for your friend to join'; }
   if (v.phase === 'mine') { status = v.lost ? 'Last chance' : 'Your turn'; sub = v.lost ? `${them} cracked your code. Crack theirs now to draw.` : `Guess ${me.guesses.length+1} of ${TRIES}.`; extra = picker('Your guess', 'Submit guess'); }
   if (v.phase === 'theirs') { status = `${them}’s turn`; sub = v.won ? `You cracked it. ${them} gets one last guess to draw.` : 'Your turn comes next.'; }
-  if (v.phase === 'check') { status = `Checking with ${them}`; sub = `Your last guess is not marked yet. The marks appear as soon as ${them} has the game open.`; extra = `<button data-do="undo">Take back this guess</button>`; }
+  if (v.phase === 'check') { status = `Checking with ${them}`; sub = `Your last guess is not marked yet. The marks appear as soon as ${them} has the game open.`; }
   if (v.phase === 'over') {
     status = v.won && v.lost ? 'A draw. You both cracked it' : v.won ? 'You win' : v.lost ? `${them} wins` : 'A draw. Both codes survived';
     sub = `Rounds won: you ${me.tally[0]}, ${them} ${me.tally[1]}.`;
@@ -427,7 +412,6 @@ function screen(){
       ${g.cheat === me.round ? `<p class="warn">The marks you were given do not match this code.</p>` : ''}
       <button class="main" data-do="again" ${p.reveal ? '' : 'disabled'}>Play again</button>${g.peer.round > me.round ? `<p>${them} is ready for another round.</p>` : ''}</section>`;
   }
-  if (g.stands === `${me.round}:${me.guesses.length - 1}` && v.phase !== 'over') sub += ' Your guess had already been marked, so it could not be taken back.';
   const invite = !g.peer && g.seat === 'A' ? `<section class="entry"><h2>Invite your friend</h2><p>Send this link to one person. The first to join takes the seat.</p><span class="link">${esc(location.href)}</span>
     <div class="row">${navigator.share ? '<button class="main" data-do="share">Share link</button>' : ''}<button data-do="copy">${note || 'Copy link'}</button></div></section>` : '';
   const playing = p?.commit && me.commit;
@@ -470,17 +454,10 @@ const act = {
     else return;
     draft = []; commit(); settle();
   },
-  undo(){
-    if (view().phase !== 'check') return;
-    const me = g.me, last = me.guesses.at(-1);
-    me.guesses = me.guesses.slice(0, -1);
-    me.undone = [...(me.undone || []), [me.guesses.length, last]];
-    draft = [...last]; commit();   // the guess goes back in the picker, ready to change
-  },
   again(){
     if (view().phase !== 'over' || !peerRound().reveal) return;
-    const m = g.me, {round, commit:c, guesses, answers, marked, reveal} = m;
-    Object.assign(m, {prev:{round, commit:c, guesses, answers, marked, reveal}, round:round+1, commit:null, guesses:[], answers:[], marked:null, undone:[], reveal:null});
+    const m = g.me, {round, commit:c, guesses, answers, reveal} = m;
+    Object.assign(m, {prev:{round, commit:c, guesses, answers, reveal}, round:round+1, commit:null, guesses:[], answers:[], reveal:null});
     g.secret = null; draft = []; commit();
   },
   async backup(){
