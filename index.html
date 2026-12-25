@@ -61,6 +61,7 @@ p+h2{margin-top:24px}
 .games a{flex:1;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:2px 12px;min-height:58px;background:var(--pale);border:2px solid var(--ink);border-radius:12px;padding:8px 14px;text-decoration:none;overflow-wrap:anywhere}
 .games small{display:block;font-weight:400;font-size:14px}
 .tag{font-weight:600;font-size:15px}.go .tag{background:var(--go);color:#fff;border-radius:8px;padding:3px 10px;font-weight:800}
+ol{margin:8px 0;padding-left:22px}li{margin:4px 0}.games li{margin:0}
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
 .chips a{display:flex;align-items:center;min-height:44px;border:2px solid var(--ink);border-radius:12px;padding:4px 14px;text-decoration:none;font-size:15px;overflow-wrap:anywhere}
 .chips a.go{background:var(--go);color:#fff}.chips a[aria-current]{background:var(--ink);color:var(--pale)}
@@ -130,13 +131,13 @@ let aes, topic, clients = [];
 const others = [];     // {room, key, aes, topic, lastSeen}
 // Run fn as if game o were the open one. fn must be synchronous. Skips games that have been removed.
 function within(o, fn){
-  const kept = [g, KEY, aes, topic, lastSeen];
-  [g, KEY, aes, topic, lastSeen] = [store.get(o.key), o.key, o.aes, o.topic, o.lastSeen];
+  const kept = [g, KEY, aes, topic, lastSeen, watching];
+  [g, KEY, aes, topic, lastSeen, watching] = [store.get(o.key), o.key, o.aes, o.topic, o.lastSeen, o.watching];
   try { return g ? fn() : undefined; }
-  finally { o.lastSeen = lastSeen; [g, KEY, aes, topic, lastSeen] = kept; }
+  finally { o.lastSeen = lastSeen; o.watching = watching; [g, KEY, aes, topic, lastSeen, watching] = kept; }
 }
 const everyGame = fn => { if (room) fn(); others.forEach(o => within(o, fn)); };
-let draft = [], nameDraft = store.get('mm-name') || '', lastSeen = 0, slow = false, note = '', shown = '', busy = false;
+let draft = [], nameDraft = store.get('mm-name') || '', lastSeen = 0, watching = 0, slow = false, note = '', noteFor = '', testNote = '', shown = '', busy = false;
 
 function mark(code, guess){
   let k = 0, same = 0;
@@ -144,7 +145,7 @@ function mark(code, guess){
   for (const c of new Set(code)) same += Math.min(code.filter(x => x === c).length, guess.filter(x => x === c).length);
   return [k, same - k];
 }
-const newMe = (seat, name) => ({id:b64(rand(9)), seat, name, rev:1, round:1, commit:null, guesses:[], answers:[], reveal:null, tally:[0,0], prev:null});
+const newMe = (seat, name) => ({id:b64(rand(9)), seat, name, rev:1, round:1, commit:null, guesses:[], answers:[], reveal:null, tally:[0,0], prev:null, ntfy:myChannel()});
 
 // ---- validation of what arrives from the other player ----
 const int = (n,lo,hi) => Number.isInteger(n) && n >= lo && n <= hi;
@@ -252,6 +253,7 @@ function mergeGames(a, b){
       tally:[0,1].map(i => Math.max(a.me.tally[i], b.me.tally[i]))};
     secret = code.secret;
   }
+  me.ntfy = pick(x => x.me.rev).me.ntfy || null;
   if (me.seat === 'A') me.guest = a.me.guest || b.me.guest || null;
   const top = a.me.rev >= b.me.rev ? a.me : b.me, bare = m => JSON.stringify({...m, rev:0});
   const tied = a.me.rev === b.me.rev && bare(a.me) !== bare(b.me);
@@ -275,6 +277,7 @@ async function fromVault(c, tag, payload){
   const mine = store.get(key), next = mine ? mergeGames(mine, d.g) : d.g;
   const moved = !mine || canon(mine) !== canon(next);
   if (!nameDraft) { nameDraft = next.me.name; store.set('mm-name', nameDraft); }
+  if (store.get('mm-ntfy') === null && NTFY.test(next.me.ntfy)) store.set('mm-ntfy', next.me.ntfy);
   if (moved) {
     store.set(key, next);
     const wake = () => { settle(); if (!mine) clients.forEach(x => x.connected && listen(x)); publish(); };
@@ -282,6 +285,28 @@ async function fromVault(c, tag, payload){
     else { const o = others.find(x => x.room === d.room) || await watch(d.room); if (o) within(o, wake); }
   }
   syncSoon(); render();
+}
+
+// ---- phone notifications ----
+// Opt-in, through the free ntfy.sh app. A player who turns this on shares a random channel name with their opponents,
+// whose pages post a short generic message there after a move. No names, codes or game links are sent.
+const NTFY = /^cd-[\w-]{22}$/;
+const myChannel = () => { const c = store.get('mm-ntfy'); return NTFY.test(c) ? c : null; };
+async function post(channel, text){
+  const q = new URLSearchParams({title:'Colorcode Duel', click:location.href.split('#')[0]});
+  const res = await fetch(`https://ntfy.sh/${channel}?${q}`, {method:'POST', body:text, keepalive:true, referrerPolicy:'no-referrer', credentials:'omit'});
+  if (!res.ok) throw Error('ntfy ' + res.status);
+}
+let owed = [];         // notifications waiting for the move itself to go out
+function tell(text){
+  const c = g?.peer?.ntfy;
+  if (!NTFY.test(c) || isFull() || Date.now() - watching < 45000) return;
+  owed = [...owed.filter(x => x[0] !== c), [c, text]]; flushOwed();
+}
+function flushOwed(){ if (linked()) for (const [c, text] of owed.splice(0)) post(c, text).catch(console.warn); }
+function setChannel(c){
+  store.set('mm-ntfy', c || false);
+  everyGame(() => { if (g && !isFull()) { g.me.ntfy = c; commit(); } });
 }
 
 // ---- network ----
@@ -304,7 +329,7 @@ async function send(tag, obj, retain, only){
   for (const c of live) c.publish(to, mqtt.Buffer ? mqtt.Buffer.from(data) : data, {qos:retain ? 1 : 0, retain});
 }
 const publish = only => { if (g && !isFull()) return send(g.seat, g.me, true, only).catch(console.error); };
-const ping = () => { if (g && !isFull()) send(g.seat + 'p', {t:Date.now(), id:g.me.id}, false).catch(console.error); };
+const ping = () => { if (g && !isFull()) send(g.seat + 'p', {t:Date.now(), id:g.me.id, vis:!document.hidden}, false).catch(console.error); };
 let hostPreview = null;   // what a guest knows before joining
 async function receive(c, t, payload){
   if (vault && t.startsWith(vault.topic)) return fromVault(c, t.slice(vault.topic.length), payload);
@@ -316,7 +341,7 @@ async function receive(c, t, payload){
 }
 function accept(tag, d){
   const o = other();
-  if (tag === o + 'p') { const was = online(); lastSeen = Date.now(); if (!was) { ping(); render(); } return; }
+  if (tag === o + 'p') { const was = online(); lastSeen = Date.now(); watching = d.vis === true ? lastSeen : 0; if (!was) { ping(); render(); } return; }
   if (tag !== o || !okDoc(d, o)) return;
   if (!g) { if (!hostPreview || d.rev > hostPreview.rev) { hostPreview = d; render(); } return; }
   if (g.seat === 'A' && g.me.guest && g.me.guest !== d.id) return;
@@ -333,7 +358,7 @@ function connect(){
   waitForLink();
   clients = RELAYS.map(url => {
     const c = mqtt.connect(url, {clientId:'mm' + b64(rand(9)), clean:true, reconnectPeriod:2000, connectTimeout:12000, keepalive:30});
-    c.on('connect', () => { downSince = 0; everLinked = true; joinVault(c); everyGame(() => { listen(c); publish(c); ping(); }); render(); });
+    c.on('connect', () => { downSince = 0; everLinked = true; joinVault(c); everyGame(() => { listen(c); publish(c); ping(); }); flushOwed(); render(); });
     c.on('close', () => { if (!linked() && !downSince) waitForLink(); render(); }); c.on('error', () => {});
     c.on('message', (t,p) => receive(c,t,p));
     return c;
@@ -382,10 +407,18 @@ const list = () => [g && summary(), ...others.map(o => within(o, summary))].filt
 const gameList = l => `<h2>My games</h2><ul class="games">${l.map(x => `<li><a href="#${esc(x.room)}" class="${x.go ? 'go' : ''}"><span>${x.them ? esc(x.them) : 'No opponent yet'}<small>Round ${x.round}, ${x.hard ? 'hard' : 'classic'}</small></span><span class="tag">${esc(x.text)}</span></a><button data-do="remove" data-room="${esc(x.room)}" aria-label="Remove game with ${x.them ? esc(x.them) : 'no opponent'}">Remove</button></li>`).join('')}</ul>`;
 const chips = l => l.length < 2 ? '' : `<nav class="chips" aria-label="Switch game">${l.sort((a,b) => a.room < b.room ? -1 : 1).map(x => `<a href="#${esc(x.room)}" ${x.room === room ? 'aria-current="page"' : `class="${x.go ? 'go' : ''}"`}>${x.them ? esc(x.them) : 'No opponent yet'}${x.room !== room && x.go ? `: ${esc(x.text.toLowerCase())}` : ''}</a>`).join('')}</nav>`;
 
+function notifyBox(){
+  const c = myChannel();
+  if (!c) return `<section class="entry"><h2>Notifications</h2><p>Get a message on your phone when someone plays, even with the game closed. Uses the free ntfy app.</p><button data-do="notify">Turn on notifications</button></section>`;
+  return `<section class="entry"><h2>Notifications are on</h2><ol><li>Install the ntfy app: <a href="https://play.google.com/store/apps/details?id=io.heckel.ntfy">Android</a> or <a href="https://apps.apple.com/us/app/ntfy/id1625396347">iPhone</a>.</li>
+    <li>On Android, <a href="ntfy://ntfy.sh/${c}?display=Colorcode+Duel">open your channel in ntfy</a>. On iPhone, add a subscription in the app with this name:</li></ol><span class="link">${c}</span>
+    <div class="row"><button data-do="copy" data-what="channel">${noteFor && note || 'Copy name'}</button><button data-do="test">Send a test</button><button data-do="silence">Turn off</button></div>
+    ${testNote ? `<p role="status">${testNote}</p>` : ''}<p>Messages say only that there is a move, never names or codes.</p></section>`;
+}
 function backupBox(){
   if (!vault) return `<section class="entry"><h2>Backup link</h2><p>Get one private link that brings back all your games, on this or any other device.</p><button data-do="backup">Create my backup link</button></section>`;
   return `<section class="entry"><h2>Backup link</h2><p>Save this once, for example in your notes or as a message to yourself. It stays up to date.</p><span class="link">${esc(vaultUrl())}</span>
-    <div class="row"><button data-do="copy">${note || 'Copy link'}</button><span>${backedUp() ? 'All games backed up' : 'Backing up…'}</span></div>
+    <div class="row"><button data-do="copy">${!noteFor && note || 'Copy link'}</button><span>${backedUp() ? 'All games backed up' : 'Backing up…'}</span></div>
     <p>Keep it to yourself: anyone with it can see your secret codes and play as you. To invite a friend, use the link inside a game.</p></section>`;
 }
 const vaultUrl = () => location.href.split('#')[0] + '#me-' + vault.key;
@@ -395,7 +428,7 @@ function screen(){
   const all = list();
   if (!room) return `<div class="narrow"><h1>Colorcode Duel</h1><p>Hide a code, send a link, and crack theirs before they crack yours.</p>${all.length ? gameList(all) + '<h2>New game</h2>' : hero}${vault && !all.length ? `<p>${slow ? 'No games found for your backup link yet. If you expect some, open the game on the device you last used.' : 'Looking for your saved games…'}</p>` : ''}
     <form data-form="create">${nameBox}<label for="mode">Difficulty</label><select id="mode"><option value="classic">Classic: 4 pegs, 6 colours</option><option value="hard">Hard: 5 pegs, 8 colours</option></select>
-    <button class="main wide">Create game</button></form>${all.length || vault ? backupBox() : ''}${rules}</div>`;
+    <button class="main wide">Create game</button></form>${all.length || vault ? notifyBox() + backupBox() : ''}${rules}</div>`;
   if (!g) {
     const h = hostPreview;
     if (!h) return `<div class="narrow"><h1>Colorcode Duel</h1>${hero}<p>${slow ? 'Still looking for this game. Ask the person who invited you to open their game page, and keep this one open.' : 'Finding the game…'}</p></div>`;
@@ -434,7 +467,7 @@ function render(){
   document.title = (turns ? `(${turns}) ` : '') + (ph === 'mine' ? 'Your turn: ' : '') + 'Colorcode Duel';
   if (html === shown) return;
   shown = html;
-  const a = document.activeElement, sel = a?.dataset?.do ? `[data-do="${a.dataset.do}"]${a.dataset.i ? `[data-i="${a.dataset.i}"]` : ''}${a.dataset.c ? `[data-c="${a.dataset.c}"]` : ''}${a.dataset.room ? `[data-room="${a.dataset.room}"]` : ''}` : a?.id === 'name' ? '#name' : '';
+  const a = document.activeElement, sel = a?.dataset?.do ? `[data-do="${a.dataset.do}"]${a.dataset.i ? `[data-i="${a.dataset.i}"]` : ''}${a.dataset.c ? `[data-c="${a.dataset.c}"]` : ''}${a.dataset.what ? `[data-what="${a.dataset.what}"]` : ''}${a.dataset.room ? `[data-room="${a.dataset.room}"]` : ''}` : a?.id === 'name' ? '#name' : '';
   const opened = !!app.querySelector('details[open]'), md = document.getElementById('mode')?.value;
   app.innerHTML = html;
   if (opened) app.querySelector('details')?.setAttribute('open','');
@@ -458,12 +491,14 @@ const act = {
     } else if (ph === 'mine') g.me.guesses.push(code);
     else return;
     draft = []; commit(); settle();
+    const now = view().phase;
+    tell(now === 'over' ? 'The round is over. Open the game to see who won.' : ph === 'mine' ? 'Your opponent made a guess.' : now === 'theirs' ? 'The codes are set. It is your turn.' : 'Your opponent chose a secret code.');
   },
   again(){
     if (view().phase !== 'over' || !peerRound().reveal) return;
     const m = g.me, {round, commit:c, guesses, answers, reveal} = m;
     Object.assign(m, {prev:{round, commit:c, guesses, answers, reveal}, round:round+1, commit:null, guesses:[], answers:[], reveal:null});
-    g.secret = null; draft = []; commit();
+    g.secret = null; draft = []; commit(); tell('Your opponent wants to play another round.');
   },
   async backup(){
     if (vault) return;
@@ -479,8 +514,17 @@ const act = {
     try { localStorage.removeItem(o.key); } catch {}
     if (vault) { store.set('mm-gone', [...goneRooms(), o.room]); syncSoon(); }
   },
-  async copy(){
-    try { await navigator.clipboard.writeText(room ? location.href : vaultUrl()); note = 'Copied'; } catch { note = 'Select the link above to copy'; }
+  notify(){ setChannel('cd-' + b64(rand(16))); testNote = ''; },
+  silence(){ setChannel(null); },
+  async test(){
+    testNote = 'Sending…'; render();
+    try { await post(myChannel(), 'Notifications work. You will hear when someone plays.'); testNote = 'Sent. It should arrive on your phone soon.'; }
+    catch { testNote = 'Could not reach ntfy.sh. An ad blocker may be blocking it.'; }
+  },
+  async copy(d){
+    const channel = d.what === 'channel';
+    try { await navigator.clipboard.writeText(channel ? myChannel() : room ? location.href : vaultUrl()); note = 'Copied'; } catch { note = 'Select it above to copy'; }
+    noteFor = channel ? 'channel' : '';
     setTimeout(() => { note = ''; render(); }, 2500);
   },
   async share(){ try { await navigator.share({title:'Colorcode Duel', text:'Crack my code before I crack yours:', url:location.href}); } catch {} }
@@ -506,7 +550,7 @@ app.addEventListener('submit', e => {
     location.hash = r;
   } else if (hostPreview && !hostPreview.guest) {
     g = {seat:'B', me:newMe('B', name), secret:null, peer:hostPreview}; 
-    save(); publish(); ping(); render();
+    save(); publish(); ping(); tell('A friend joined your game.'); render();
   }
 });
 addEventListener('keydown', e => {
@@ -525,7 +569,7 @@ addEventListener('storage', async e => {
   }
   render();
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { if (clients.length && !linked()) waitForLink(); everyGame(ping); render(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { if (clients.length && !linked()) waitForLink(); everyGame(ping); render(); } else everyGame(ping); });
 setInterval(check, 1500);
 
 const goodRoom = r => /^[\w-]{22}$/.test(r);
@@ -535,7 +579,7 @@ async function unlock(r){
 }
 async function watch(r){
   if (!goodRoom(r) || r === room) return;
-  const o = {room:r, key:'mm:' + r, lastSeen:0, ...await unlock(r)};
+  const o = {room:r, key:'mm:' + r, lastSeen:0, watching:0, ...await unlock(r)};
   if (others.some(x => x.room === r)) return;
   try { if (!within(o, () => { summary(); return true; })) return; } catch { return; }   // skip unreadable saves
   others.push(o); return o;
